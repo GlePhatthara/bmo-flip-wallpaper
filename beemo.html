@@ -1,0 +1,591 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>BMO Face — animated wallpaper</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #2e9e8f; /* teal, matches canvas so any letterboxing blends */
+    overflow: hidden;
+  }
+  /* The canvas is square-ish (cover-screen ratio). Center it. */
+  #stage {
+    display: block;
+    margin: 0 auto;
+    /* On-screen preview scales down; capture uses the real pixel size. */
+    width: 100vmin;
+    height: auto;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage" width="1440" height="1496"></canvas>
+<script>
+/* ============================================================================
+   BMO animated face — single-file Canvas animation.
+
+   Design:
+   - Size 1440x1496 (Galaxy Z Flip 5 cover-screen ratio x2).
+   - BMO body (face + buttons), lined-art style, on a teal background.
+   - The smile is one fixed curve (never stretches); expression comes from the
+     eyes (blink / wink / glance) plus a surprised "oh" mouth.
+   - "Calm" cadence: hold the neutral smile, punctuate with quick actions.
+   - Mixed transitions: blink/wink POP fast; surprise TWEENs with a little
+     overshoot; look-around glides smoothly.
+   - Seamless loop: the timeline starts and ends on the exact same neutral
+     frame, so the MP4 loops without a visible seam.
+
+   Rendering model: everything is drawn parametrically from a small set of
+   animated variables (eye openness, pupil offset, mouth shape, brow). Each
+   keyframe sets target values; we interpolate toward them with per-segment
+   easing. No sprite sheet — keeps it crisp at any resolution.
+
+   The capture script reads window.__BMO.loopMs to know the loop length and
+   advances time deterministically via window.__BMO.renderAt(ms) so every run
+   produces identical frames (no reliance on wall-clock / requestAnimationFrame
+   jitter). That determinism is what makes the exported loop reproducible.
+============================================================================ */
+
+const cv = document.getElementById('stage');
+const ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height;
+
+/* ---- Palette (sampled to match the reference art) ---------------------- */
+const COL = {
+  bg:        '#2e9e8f', // teal field behind BMO
+  faceLight: '#a7e0c0', // BMO's light-green screen/face
+  faceEdge:  '#93d4b0', // slightly darker rounded edge
+  eye:       '#1c1c1c', // near-black eyes
+  mouth:     '#15543c', // dark-green open mouth interior
+  mouthFill: '#1d6b4a', // lower mouth / tongue band
+  teeth:     '#ffffff', // the white upper-lip / teeth shape
+  brow:      '#1c1c1c',
+  // --- body controls below the face (ref image 2, doodleshoppe BMO) ---
+  bar:       '#14352f', // long dark speaker / cartridge bar
+  dpad:      '#f2c94c', // yellow D-pad (plus / cross)
+  btnRed:    '#eb3b2e', // big red button
+  btnGreen:  '#27c93f', // small green button
+  triBlue:   '#36c9e8', // light-blue triangle
+  dash:      '#1b3a8f', // the two short blue dashes (lower left)
+  ledCore:   '#1b3a8f', // the small navy dot at the bar's right end ("breathes")
+  outline:   '#101814', // black outline around every element (ref: outlined style)
+};
+/* Outline weight, proportional to the frame. Every body element + the face
+   panel gets stroked with COL.outline at this width for the lined-art look. */
+const OUTLINE_W = W * 0.0022;
+
+/* ---- Face geometry ----------------------------------------------------- */
+/* Layout matches reference image 2 (the full doodleshoppe BMO): the face is a
+   horizontal rounded "screen" in the UPPER part of the frame, and the entire
+   lower half holds the body controls (D-pad, coloured buttons, bar, etc).
+   The face is deliberately SMALL so all the buttons fit. */
+const FACE = {
+  cx: W / 2,
+  cy: H * 0.345,        // upper portion
+  w:  W * 0.60,
+  h:  H * 0.345,        // wider than tall -> "screen" proportion like ref 2
+  r:  W * 0.055,        // corner radius
+};
+
+/* Eye home positions (relative to face center). Eyes are perfect CIRCLES of a
+   fixed radius — they never resize, only blink (close) or shift (gaze). */
+const EYE = {
+  dx: FACE.w * 0.255,  // horizontal distance from center to each eye
+  dy: -FACE.h * 0.10,  // eyes sit above face center (moved up a little)
+  r:  FACE.w * 0.026,  // tiny round dots, matching the source art
+};
+
+/* Mouth home box. Sits just under the eyes (eyes are at dy = -0.10*h). Moved up
+   MORE than the eyes, so the smile is closer to them than before. */
+const MOUTH = {
+  cx: FACE.cx,
+  cy: FACE.cy - FACE.h * 0.02,
+  w:  FACE.w * 0.34,
+  h:  FACE.h * 0.20,
+};
+
+/* Body controls BELOW the face, laid out to match reference image 2. All
+   positions are absolute canvas coords (the body isn't centred on the face).
+   Coordinate reminder: x grows right, y grows down; frame is 1440 x 1496. */
+const FB = FACE.cy + FACE.h / 2;   // y of the face's bottom edge
+const BODY = {
+  // long dark bar, just under the face, spanning most of the width
+  bar:   { x: W * 0.26, y: FB + H * 0.060, w: W * 0.42, h: H * 0.022, r: H * 0.008 },
+  // small navy "LED" dot sitting at the bar's right END (this is what breathes).
+  // In ref image 2 this is the only navy dot up here — no separate button.
+  led:   { cx: W * 0.655, cy: FB + H * 0.071, r: W * 0.016 },
+  // yellow D-pad (a plus / cross) on the lower-left
+  dpad:  { cx: W * 0.345, cy: FB + H * 0.165, arm: W * 0.052, thick: W * 0.040 },
+  // light-blue triangle, centre
+  tri:   { cx: W * 0.575, cy: FB + H * 0.150, r: W * 0.030 },
+  // small green button, upper-right of the triangle
+  green: { cx: W * 0.700, cy: FB + H * 0.150, r: W * 0.022 },
+  // big red button, lower-right
+  red:   { cx: W * 0.640, cy: FB + H * 0.235, r: W * 0.050 },
+  // two short navy dashes, lower-left (below the D-pad)
+  dash:  { y: FB + H * 0.240, w: W * 0.058, h: H * 0.013, gap: W * 0.030, x: W * 0.285 },
+};
+
+/* ============================================================================
+   Animation state model.
+   Each variable is a normalized scalar the draw code understands:
+     eyeOpenL/R : 0 = fully closed, 1 = fully open (round)
+     pupilX     : -1..1 horizontal gaze (fraction of allowed travel)
+     pupilY     : -1..1 vertical gaze
+     mouth      : shape selector blended via discrete draw + size scalar
+     mouthOpen  : 0..1 how open/big the mouth is
+     brow       : 0 = none (resting), 1 = raised (surprise)
+   ========================================================================== */
+function neutral() {
+  return {
+    eyeOpenL: 1, eyeOpenR: 1,
+    pupilX: 0, pupilY: 0,
+    mouthShape: 'smile', // 'smile' | 'grin' | 'oh'
+    mouthOpen: 0.55,
+    brow: 0,
+  };
+}
+
+/* ---- Easing functions -------------------------------------------------- */
+const Ease = {
+  linear: t => t,
+  inOut:  t => t < 0.5 ? 2*t*t : 1 - Math.pow(-2*t + 2, 2) / 2,
+  out:    t => 1 - Math.pow(1 - t, 3),
+  /* overshoot: passes the target then settles — gives weight to surprise/grin */
+  back:   t => {
+    const c1 = 1.70158, c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  },
+  /* a quick symmetric pop for blink/wink: 0 -> 1 -> 0 within the segment */
+  pop:    t => Math.sin(Math.PI * t),
+};
+
+/* ============================================================================
+   TIMELINE
+   A list of segments. Each segment has a duration (ms), an easing, and a
+   target partial-state. Some segments are "pop" gestures (blink/wink) that
+   return to the prior state automatically.
+
+   Total is tuned to ~12s and begins+ends on neutral for a seamless loop.
+   ========================================================================== */
+
+// Durations (ms)
+const HOLD   = 1500; // calm hold on the smile (still has a breath, ~12s total)
+const HOLD_S = 700;  // shorter hold between quick beats
+const BLINK  = 140;  // a real blink is fast
+const WINK   = 220;  // wink slightly slower than a blink (it's deliberate)
+const POPIN  = 260;  // surprise / grin tween-in (with overshoot)
+const SETTLE = 420;  // settle back from a big expression
+const GLIDE  = 700;  // smooth gaze move
+
+/* Segment helpers. Each returns {dur, ease, kind, to} where:
+   - kind 'to'   : interpolate current -> {to} using ease.
+   - kind 'pop'  : temporary gesture; value goes out and back via Ease.pop,
+                   applied to the fields named in `fields`.                 */
+const seg = {
+  hold:  (dur) => ({ dur, kind: 'to', ease: Ease.linear, to: {} }),
+  to:    (dur, ease, to) => ({ dur, kind: 'to', ease, to }),
+  pop:   (dur, fields, depth) => ({ dur, kind: 'pop', ease: Ease.pop, fields, depth }),
+};
+
+/* The full loop. Read top-to-bottom as BMO's performance. */
+const TIMELINE = [
+  // 0) start neutral, hold (calm) — this is the seam anchor
+  seg.hold(HOLD),
+
+  // 1) BLINK (pop, fast) — eyes close & reopen
+  seg.pop(BLINK, ['eyeOpenL', 'eyeOpenR'], 1.0),
+  seg.hold(HOLD_S),
+
+  // 2) WINK (pop, right eye only). Mouth NEVER changes shape — the smile is
+  //    a single fixed curve for the whole loop, so it can't "stretch".
+  seg.pop(WINK, ['eyeOpenR'], 1.0),
+  seg.hold(HOLD_S),
+
+  // 3) SURPRISED — brows up + mouth -> "oh" (the only mouth that ever changes).
+  //    Eyes stay the SAME round dots; surprise reads via brow + open mouth.
+  seg.to(POPIN, Ease.back, { brow: 1, mouthShape: 'oh' }),
+  seg.hold(700),
+  seg.to(SETTLE, Ease.out, neutralPick(['brow','mouthShape'])),
+  seg.hold(HOLD_S),
+
+  // 4) PLAYFUL EYES — look up briefly, then a quick double-blink. Adds life
+  //    without touching the mouth (grin removed: mouth must not stretch).
+  seg.to(GLIDE, Ease.inOut, { pupilY: -1 }),
+  seg.hold(500),
+  seg.to(GLIDE, Ease.inOut, { pupilY: 0 }),
+  seg.pop(BLINK, ['eyeOpenL', 'eyeOpenR'], 1.0),
+  seg.to(110, Ease.linear, {}),
+  seg.pop(BLINK, ['eyeOpenL', 'eyeOpenR'], 1.0),
+  seg.hold(HOLD_S),
+
+  // 5) LOOK AROUND — gaze glides right, then left, then re-center (smooth)
+  seg.to(GLIDE, Ease.inOut, { pupilX: 1 }),
+  seg.hold(300),
+  seg.to(GLIDE, Ease.inOut, { pupilX: -1 }),
+  seg.hold(300),
+  seg.to(GLIDE, Ease.inOut, { pupilX: 0 }),
+  seg.hold(HOLD_S),
+
+  // 6) double BLINK to close the loop lively, then land on neutral
+  seg.pop(BLINK, ['eyeOpenL', 'eyeOpenR'], 1.0),
+  seg.to(120, Ease.linear, {}),
+  seg.pop(BLINK, ['eyeOpenL', 'eyeOpenR'], 1.0),
+
+  // 8) final calm hold -> returns us to the exact neutral seam
+  seg.hold(HOLD),
+];
+
+/* neutralPick: a {to} that resets the named fields back to neutral values. */
+function neutralPick(fields) {
+  const n = neutral(), out = {};
+  for (const f of fields) out[f] = n[f];
+  return out;
+}
+
+/* Precompute segment start times and the total loop length. */
+const SEG_START = [];
+let _t = 0;
+for (const s of TIMELINE) { SEG_START.push(_t); _t += s.dur; }
+const LOOP_MS = _t;
+
+/* ============================================================================
+   Sampling the timeline at an arbitrary time -> a concrete face state.
+   We walk segments, carrying a "base" state forward. 'to' segments lerp the
+   base toward their target and, once finished, the target becomes the new
+   base. 'pop' segments apply a transient offset on top of the current base
+   without permanently changing it.
+   ========================================================================== */
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function sampleAt(timeMs) {
+  let base = neutral();
+  const tmod = ((timeMs % LOOP_MS) + LOOP_MS) % LOOP_MS;
+
+  for (let i = 0; i < TIMELINE.length; i++) {
+    const s = TIMELINE[i];
+    const start = SEG_START[i];
+    const end = start + s.dur;
+
+    if (s.kind === 'to') {
+      // Build the resolved target = base overlaid with this segment's `to`.
+      const target = Object.assign({}, base, s.to);
+
+      if (tmod >= end) {
+        // segment fully in the past -> commit target as new base
+        base = target;
+        continue;
+      }
+      if (tmod < start) {
+        // segment in the future -> base already correct; stop here
+        break;
+      }
+      // inside this segment -> interpolate numeric fields
+      const u = s.dur === 0 ? 1 : Ease.clampApply(s.ease, (tmod - start) / s.dur);
+      return blendStates(base, target, u);
+    }
+
+    if (s.kind === 'pop') {
+      if (tmod >= end || tmod < start) {
+        // pops don't change base; skip when outside
+        if (tmod < start) break;
+        continue;
+      }
+      const u = (tmod - start) / s.dur;
+      const amt = s.ease(u) * (s.depth ?? 1); // 0->1->0
+      const out = Object.assign({}, base);
+      // For eye-open pops, drive the value DOWN to 0 (closed) at the peak.
+      for (const f of s.fields) {
+        if (f.startsWith('eyeOpen')) {
+          out[f] = base[f] * (1 - amt);
+        }
+      }
+      return out;
+    }
+  }
+  return base;
+}
+
+/* clampApply guard (in case eases over/undershoot the [0,1] input). */
+Ease.clampApply = (fn, t) => fn(Math.max(0, Math.min(1, t)));
+
+/* Blend two full states by u. Numeric fields lerp; the discrete mouthShape
+   switches at the midpoint (mouth morph is faked by size + shape swap, which
+   reads fine at these speeds). */
+function blendStates(a, b, u) {
+  return {
+    eyeOpenL: lerp(a.eyeOpenL, b.eyeOpenL, u),
+    eyeOpenR: lerp(a.eyeOpenR, b.eyeOpenR, u),
+    pupilX:   lerp(a.pupilX,   b.pupilX,   u),
+    pupilY:   lerp(a.pupilY,   b.pupilY,   u),
+    mouthOpen:lerp(a.mouthOpen,b.mouthOpen,u),
+    brow:     lerp(a.brow,     b.brow,     u),
+    mouthShape: u < 0.5 ? a.mouthShape : b.mouthShape,
+  };
+}
+
+/* ============================================================================
+   DRAWING
+   ========================================================================== */
+function roundRect(x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y,     x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x,     y + h, rr);
+  ctx.arcTo(x,     y + h, x,     y,     rr);
+  ctx.arcTo(x,     y,     x + w, y,     rr);
+  ctx.closePath();
+}
+
+/* Stroke the CURRENT path as a black outline. Call right after building a path
+   (and after filling it). */
+function outline(width) {
+  ctx.strokeStyle = COL.outline;
+  ctx.lineWidth = width ?? OUTLINE_W;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+}
+
+/* Build a CLOSED path through `pts` ([ [x,y], ... ]) with every corner rounded
+   by radius `r` (via arcTo). Rounds the FILL, not just the stroke. */
+function roundedPolyPath(pts, r) {
+  ctx.beginPath();
+  const n = pts.length;
+  // start at the midpoint of the first edge so arcTo has a clean entry
+  const mid = (i, j) => [(pts[i][0] + pts[j][0]) / 2, (pts[i][1] + pts[j][1]) / 2];
+  let [sx, sy] = mid(n - 1, 0);
+  ctx.moveTo(sx, sy);
+  for (let i = 0; i < n; i++) {
+    const cur = pts[i], nxt = pts[(i + 1) % n];
+    ctx.arcTo(cur[0], cur[1], nxt[0], nxt[1], r);
+  }
+  ctx.closePath();
+}
+
+function drawFacePanel() {
+  const { cx, cy, w, h, r } = FACE;
+  const x = cx - w / 2, y = cy - h / 2;
+  // face fill + black outline (the screen bezel)
+  ctx.fillStyle = COL.faceLight;
+  roundRect(x, y, w, h, r);
+  ctx.fill();
+  outline(OUTLINE_W * 1.1);
+}
+
+function drawEye(side, st) {
+  const sign = side === 'L' ? -1 : 1;
+  const open = side === 'L' ? st.eyeOpenL : st.eyeOpenR;
+  // Gaze travel is generous so "look around" reads clearly on a small screen.
+  const ex = FACE.cx + sign * EYE.dx + st.pupilX * EYE.r * 2.2;
+  const ey = FACE.cy + EYE.dy + st.pupilY * EYE.r * 1.5;
+
+  ctx.fillStyle = COL.eye;
+
+  if (open <= 0.06) {
+    // closed -> a short rounded line (blink / wink)
+    const lw = EYE.r * 1.5;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = COL.eye;
+    ctx.lineWidth = EYE.r * 0.5;
+    ctx.beginPath();
+    ctx.moveTo(ex - lw / 2, ey);
+    ctx.quadraticCurveTo(ex, ey + EYE.r * 0.45, ex + lw / 2, ey);
+    ctx.stroke();
+    ctx.restore();
+    return;
+  }
+
+  // open -> a perfect circle of FIXED radius. `open` only drives the blink
+  // transition: 0.06..1 squashes the circle vertically as the lid closes, but
+  // a resting eye (open === 1) is always the same round dot, never resized.
+  ctx.save();
+  ctx.translate(ex, ey);
+  ctx.beginPath();
+  ctx.ellipse(0, 0, EYE.r, EYE.r * open, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBrow(side, st) {
+  if (st.brow <= 0.02) return;
+  const sign = side === 'L' ? -1 : 1;
+  const ex = FACE.cx + sign * EYE.dx;
+  const baseY = FACE.cy + EYE.dy - EYE.r * 1.9;
+  const y = baseY - st.brow * EYE.r * 0.6; // lift with surprise
+  const w = EYE.r * 1.7;
+  ctx.save();
+  ctx.strokeStyle = COL.brow;
+  ctx.lineCap = 'round';
+  ctx.lineWidth = EYE.r * 0.38;
+  ctx.globalAlpha = Math.min(1, st.brow);
+  ctx.beginPath();
+  ctx.moveTo(ex - w / 2, y + 4);
+  ctx.quadraticCurveTo(ex, y - 6, ex + w / 2, y + 4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* Mouth. Two visual styles:
+   - 'smile' / 'grin' : a thin dark curved smile LINE `‿`. Its shape is FIXED
+     (never scales with mouthOpen) so the smile NEVER pulses. Grin is a single
+     fixed step wider + deeper than smile — that's the only difference.
+   - 'oh'             : an open mouth drawn SOLID (dark-green fill + green
+     tongue) like the reference sheet, at a fixed size. */
+function drawMouth(st) {
+  const { cx, cy, w, h } = MOUTH;
+
+  if (st.mouthShape === 'oh') {
+    // surprised: a solid dark-green oval with a lighter green tongue. Fixed
+    // size — does not breathe with mouthOpen.
+    const rw = w * 0.30, rh = h * 0.62;
+    const my = cy + h * 0.16;
+    ctx.save();
+    ctx.fillStyle = COL.mouth;
+    ctx.beginPath();
+    ctx.ellipse(cx, my, rw, rh, 0, 0, Math.PI * 2);
+    ctx.fill();
+    outline(); // black outline around the open mouth
+    // tongue: a green half-disc hugging the bottom interior
+    ctx.fillStyle = COL.mouthFill;
+    ctx.beginPath();
+    ctx.ellipse(cx, my + rh * 0.42, rw * 0.78, rh * 0.34, 0, 0, Math.PI);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  // smile: ONE fixed curved line. No grin, no mouthOpen — the smile is the
+  //  same `‿` curve for the whole loop and literally cannot stretch.
+  const span  = w * 0.92;
+  const depth = h * 0.68;          // deep curve, like the reference `‿`
+  const my = cy;
+
+  ctx.save();
+  ctx.strokeStyle = COL.eye;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = FACE.w * 0.016;  // line weight tied to the face, not the eyes
+  ctx.beginPath();
+  ctx.moveTo(cx - span / 2, my);
+  ctx.quadraticCurveTo(cx, my + depth, cx + span / 2, my);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/* Filled circle with a black outline (the lined-art look). */
+function circle(cx, cy, r, color, outlineW) {
+  ctx.fillStyle = color;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+  outline(outlineW ?? OUTLINE_W);
+}
+
+/* All of BMO's body controls, positioned per reference image 2 — every shape
+   gets a black outline. `glow` is 0..1 -> the blue LED's breathing pulse. */
+function drawBody(glow) {
+  // (1) Long dark bar under the face.
+  ctx.fillStyle = COL.bar;
+  roundRect(BODY.bar.x, BODY.bar.y, BODY.bar.w, BODY.bar.h, BODY.bar.r);
+  ctx.fill(); outline();
+
+  // (2) D-pad: a yellow plus/cross with ROUNDED corners (one rounded path).
+  const d = BODY.dpad, a = d.arm, t2 = d.thick / 2;
+  roundedPolyPath([
+    [d.cx - t2, d.cy - a], [d.cx + t2, d.cy - a],
+    [d.cx + t2, d.cy - t2], [d.cx + a,  d.cy - t2],
+    [d.cx + a,  d.cy + t2], [d.cx + t2, d.cy + t2],
+    [d.cx + t2, d.cy + a], [d.cx - t2, d.cy + a],
+    [d.cx - t2, d.cy + t2], [d.cx - a,  d.cy + t2],
+    [d.cx - a,  d.cy - t2], [d.cx - t2, d.cy - t2],
+  ], d.thick * 0.30);
+  ctx.fillStyle = COL.dpad; ctx.fill(); outline();
+
+  // (3) Light-blue triangle with ROUNDED corners + outline.
+  const t = BODY.tri;
+  roundedPolyPath([
+    [t.cx,            t.cy - t.r],
+    [t.cx + t.r*0.92, t.cy + t.r*0.72],
+    [t.cx - t.r*0.92, t.cy + t.r*0.72],
+  ], t.r * 0.34);
+  ctx.fillStyle = COL.triBlue; ctx.fill(); outline();
+
+  // (4) Coloured buttons (green + big red).
+  circle(BODY.green.cx, BODY.green.cy, BODY.green.r, COL.btnGreen);
+  circle(BODY.red.cx,   BODY.red.cy,   BODY.red.r,   COL.btnRed);
+
+  // (5) Two short blue dashes, lower-left.
+  ctx.fillStyle = COL.dash;
+  for (let i = 0; i < 2; i++) {
+    roundRect(BODY.dash.x + i * (BODY.dash.w + BODY.dash.gap), BODY.dash.y,
+              BODY.dash.w, BODY.dash.h, BODY.dash.h / 2);
+    ctx.fill(); outline(OUTLINE_W * 0.7);
+  }
+
+  // (6) The small navy LED at the bar's right end — breathes gently.
+  const L = BODY.led;
+  ctx.save();
+  const g = ctx.createRadialGradient(L.cx, L.cy, L.r * 0.5, L.cx, L.cy, L.r * (1.7 + 0.6 * glow));
+  g.addColorStop(0, `rgba(90,160,255,${0.35 * glow})`);
+  g.addColorStop(1, 'rgba(90,160,255,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(L.cx, L.cy, L.r * (1.7 + 0.6 * glow), 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  const lit = 0.7 + 0.3 * glow;
+  circle(L.cx, L.cy, L.r, `rgb(${Math.round(0x1b*lit+15)}, ${Math.round(0x3a*lit+30)}, ${Math.round(0x8f*lit+50)})`);
+}
+
+function drawFrame(st, glow) {
+  // background
+  ctx.fillStyle = COL.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  drawFacePanel();
+  drawBrow('L', st); drawBrow('R', st);
+  drawEye('L', st);  drawEye('R', st);
+  drawMouth(st);
+  drawBody(glow);
+}
+
+/* ============================================================================
+   PLAYBACK
+   - Live preview: requestAnimationFrame using performance.now().
+   - Capture: window.__BMO.renderAt(ms) for deterministic frame stepping.
+   ========================================================================== */
+function renderAt(ms) {
+  // LED breathes exactly 2 full cycles per loop, so glow(0) === glow(LOOP_MS)
+  // and the wallpaper loops seamlessly. 0.5..1.0 range = a gentle pulse.
+  const phase = ((ms % LOOP_MS) + LOOP_MS) % LOOP_MS / LOOP_MS;
+  const glow = 0.5 + 0.5 * (0.5 - 0.5 * Math.cos(2 * Math.PI * 2 * phase));
+  drawFrame(sampleAt(ms), glow);
+}
+
+let _raf = null, _t0 = null, _paused = false;
+function loop(now) {
+  if (_t0 === null) _t0 = now;
+  if (!_paused) renderAt(now - _t0);
+  _raf = requestAnimationFrame(loop);
+}
+
+window.__BMO = {
+  loopMs: LOOP_MS,
+  width: W,
+  height: H,
+  renderAt,                          // capture hook: draw exactly time=ms
+  sampleAt,                          // debug hook: read the state at time=ms
+  pause()  { _paused = true; },
+  play()   { _paused = false; },
+};
+
+// Start live preview.
+renderAt(0);
+_raf = requestAnimationFrame(loop);
+
+// Expose loop length in the title for quick sanity check.
+document.title = `BMO face — ${(LOOP_MS/1000).toFixed(1)}s loop`;
+</script>
+</body>
+</html>
