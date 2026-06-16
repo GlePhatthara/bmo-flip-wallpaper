@@ -3,7 +3,7 @@
 An animated **BMO** wallpaper for the **Samsung Galaxy Z Flip** cover screen.
 The face is a tiny, looping animation — it blinks, winks, glances around, and
 reacts — rendered entirely from code (HTML5 Canvas), then baked into a seamless
-4K-quality MP4.
+looping MP4 (in both standard and high-res sizes).
 
 > Unofficial fan art. BMO is a character from *Adventure Time*. See [LICENSE](LICENSE).
 
@@ -15,20 +15,24 @@ reacts — rendered entirely from code (HTML5 Canvas), then baked into a seamles
 
 | File | What it is |
 |------|------------|
-| `beemo-4k.mp4` | **The wallpaper** — ready to use. 1440×1496, 60 fps, ~16.6 s seamless loop. |
+| `beemo-720.mp4` | **The wallpaper (standard).** 720×748 — the exact Galaxy Z Flip 5 cover-screen resolution. Smaller file; use this unless you want extra sharpness. |
+| `beemo-1440.mp4` | **The wallpaper (high-res).** 1440×1496 — the same thing at 2× for crispness / future-proofing. |
 | `beemo.html` | The animation itself — open it in any browser to watch it live. |
 | `capture.mjs` | Script that renders `beemo.html` to a frame sequence and encodes the MP4. |
 | `LICENSE` | MIT (code) + a note about the character. |
 
-The video is **1440 × 1496** — exactly the Galaxy Z Flip 5 cover-screen aspect
-ratio (720 × 748) at 2× for crispness. No 4K waste: Android would just crop a
-true-4K file down to the cover screen anyway.
+Both videos share the Galaxy Z Flip 5 cover-screen aspect ratio (720 × 748).
+`beemo-720.mp4` matches the screen pixel-for-pixel; `beemo-1440.mp4` is the
+2× render (downscaled to 720 gives the standard file — so 720 is effectively
+supersampled and very clean). Both loop seamlessly at 60 fps. There's no point
+going past 2× — Android crops anything larger down to the cover screen anyway.
 
 ---
 
 ## Just want the wallpaper?
 
-Grab **`beemo-4k.mp4`** and set it as your cover-screen wallpaper.
+Grab **`beemo-720.mp4`** (standard) — or **`beemo-1440.mp4`** if you want the
+extra-sharp version — and set it as your cover-screen wallpaper.
 
 The Z Flip cover screen doesn't accept video wallpapers from the stock settings,
 so use one of these:
@@ -36,10 +40,10 @@ so use one of these:
 1. **Good Lock → Cover Screen / Wonderland** (Samsung's official app) — some One UI
    versions support video or GIF backgrounds on the cover screen.
 2. **A video-wallpaper app** from the Play Store (e.g. "Video Live Wallpaper") —
-   load `beemo-4k.mp4` and set it for the cover/AOD.
+   load the MP4 and set it for the cover/AOD.
 3. If an app only accepts **GIF**, convert it:
    ```bash
-   ffmpeg -i beemo-4k.mp4 beemo.gif
+   ffmpeg -i beemo-720.mp4 beemo.gif
    ```
 
 > Cover-screen video support depends on your One UI + Good Lock version.
@@ -55,9 +59,17 @@ npm install playwright       # the headless browser used to render frames
 npx playwright install chromium
 # install ffmpeg too (https://ffmpeg.org) — e.g. winget install Gyan.FFmpeg on Windows
 
-node capture.mjs             # renders frames -> encodes beemo-4k.mp4 (60 fps)
+node capture.mjs             # renders frames -> encodes the 1440×1496 MP4 (60 fps)
 node capture.mjs --fps 30    # smaller file
 node capture.mjs --frames-only   # just the PNG frames, encode yourself
+```
+
+`capture.mjs` outputs the high-res `beemo-1440.mp4`. To make the standard
+720×748 version, downscale it with ffmpeg:
+
+```bash
+ffmpeg -i beemo-1440.mp4 -vf "scale=720:748:flags=lanczos" \
+  -c:v libx264 -pix_fmt yuv420p -crf 18 -movflags +faststart beemo-720.mp4
 ```
 
 To preview without rendering, just open **`beemo.html`** in a browser.
@@ -89,7 +101,7 @@ beemo.html  (Canvas animation, deterministic via window.__BMO.renderAt(ms))
 frames/frame_00000.png …      (lossless PNG sequence, one full loop)
      │   ffmpeg encodes H.264, yuv420p, +faststart
      ▼
-beemo-4k.mp4                  (seamless looping wallpaper)
+beemo-1440.mp4                (seamless looping wallpaper; downscale -> beemo-720.mp4)
 ```
 
 Rendering is **deterministic** — frames come from `renderAt(exactMs)`, not

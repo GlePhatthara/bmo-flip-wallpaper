@@ -17,7 +17,7 @@
 
    Output:
      frames/frame_00000.png ...     # intermediate (kept; delete if you like)
-     beemo-4k.mp4                   # final video
+     beemo-1440.mp4                   # final video
 ============================================================================ */
 
 import { chromium } from 'playwright';
@@ -30,7 +30,7 @@ import os from 'node:os';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HTML = 'file:///' + join(HERE, 'beemo.html').replace(/\\/g, '/');
 const FRAMES_DIR = join(HERE, 'frames');
-const OUT_MP4 = join(HERE, 'beemo-4k.mp4');
+const OUT_MP4 = join(HERE, 'beemo-1440.mp4');
 
 /* ---- args -------------------------------------------------------------- */
 const argv = process.argv.slice(2);
@@ -138,14 +138,14 @@ const { frameCount } = await renderFrames();
 if (FRAMES_ONLY) {
   console.log(`\nWrote ${frameCount} PNGs to frames/. Skipping encode (--frames-only).`);
   console.log('Encode later with any ffmpeg:');
-  console.log(`  ffmpeg -y -framerate ${FPS} -i frames/frame_%05d.png -c:v libx264 -pix_fmt yuv420p -crf 16 -movflags +faststart beemo-4k.mp4`);
+  console.log(`  ffmpeg -y -framerate ${FPS} -i frames/frame_%05d.png -c:v libx264 -pix_fmt yuv420p -crf 16 -movflags +faststart beemo-1440.mp4`);
   process.exit(0);
 }
 
 const ffmpeg = await findFfmpeg();
 if (!ffmpeg) {
   console.log('\n⚠ ffmpeg not found. Frames are in frames/. Install ffmpeg, then:');
-  console.log(`  ffmpeg -y -framerate ${FPS} -i frames/frame_%05d.png -c:v libx264 -pix_fmt yuv420p -crf 16 -movflags +faststart beemo-4k.mp4`);
+  console.log(`  ffmpeg -y -framerate ${FPS} -i frames/frame_%05d.png -c:v libx264 -pix_fmt yuv420p -crf 16 -movflags +faststart beemo-1440.mp4`);
   process.exit(0);
 }
 
